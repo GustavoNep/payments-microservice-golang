@@ -1,5 +1,11 @@
 {
-    "[sql][pgsql][postgres]": {
+    "files.associations": {
+        "**/db/*/migrations/*.sql": "postgres"
+    },
+    "[postgres]": {
+        "editor.formatOnSave": false
+    },
+    "[sql][pgsql]": {
         "editor.defaultFormatter": "bradymholt.pgformatter",
         "editor.formatOnSave": true
     },

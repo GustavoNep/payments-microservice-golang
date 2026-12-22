@@ -106,13 +106,13 @@ END;
 $$;
 
 CREATE TRIGGER transactions_append_only
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON transactions
-    FOR EACH STATEMENT
+    BEFORE UPDATE OR DELETE ON transactions
+    FOR EACH ROW
     EXECUTE FUNCTION forbid_ledger_changes();
 
 CREATE TRIGGER entries_append_only
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON entries
-    FOR EACH STATEMENT
+    BEFORE UPDATE OR DELETE ON entries
+    FOR EACH ROW
     EXECUTE FUNCTION forbid_ledger_changes();
 
 -- Balances are derived from entries, never stored.
