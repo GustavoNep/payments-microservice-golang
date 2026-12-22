@@ -9,9 +9,10 @@ services:
     ports:
       - "5432:5432"
     volumes: 
-      - pgdata:/var/lib/postgressql/data
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg-isready -U payments"]
+      test: ["CMD-SHELL", "pg_isready -U payments -d payments"]
       interval: 5s
       timeout: 3s
       retries: 10
