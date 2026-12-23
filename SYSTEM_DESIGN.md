@@ -1,22 +1,79 @@
 # Wallet service system design
 
-The wallet service will record transfers in a PostgreSQL double-entry ledger. Each transfer must explain where the money came from and where it went. The ledger must preserve enough history to reconstruct each account's balance.
+The wallet package records money movements in a PostgreSQL double-entry ledger. The [HTTP server](cmd/wallet/main.go) exposes health checks on port 8081. It opens a database pool at startup, but does not yet construct the wallet repository or expose a transfer endpoint.
 
-## Current implementation
+## Service lifecycle
 
-The [Go service](cmd/wallet/main.go) listens on port 8081. Its only route, `GET /healthz`, returns HTTP 200 and `{"status": "ok"}`. This checks whether the HTTP server responds. It does not check dependencies.
+### PostgreSQL connection pool
 
-The server allows five seconds to read request headers. It runs in a goroutine while the main goroutine waits for SIGINT or SIGTERM. On either signal, the service stops accepting new connections and allows up to ten seconds for active requests to finish.
+The service reads `WALLET_DATABASE_URL` and defaults to the local wallet database in [Docker Compose](docker-compose.yml). It uses PostgreSQL 17. Redis and NATS are available locally but have no role in the current wallet flow.
 
-[Docker Compose](docker-compose.yml) provides PostgreSQL 17, Redis 8 and NATS 2.11 locally. The Go service does not connect to them yet. The ledger, database constraints and transfer API described below are planned. The roles of Redis and NATS remain open.
+[NewPool](internal/platform/postgres/postgres.go) creates a shared `pgxpool.Pool` and gives the initial ping five seconds. If the ping fails, it closes the pool and startup fails.
 
-## Proposed ledger
+| Setting | Current value | Purpose |
+| --- | --- | --- |
+| Minimum and maximum connections | 2–10 per instance | Keep connections warm and cap each replica's use of PostgreSQL. |
+| Connection lifetime | 1 hour plus up to 5 minutes of jitter | Stagger connection replacement. |
+| Idle timeout and maintenance interval | 15 minutes and 30 seconds | Periodically retire idle connections. |
+| Connect timeout | 5 seconds | Bound each connection attempt. |
+
+### Health checks
+
+| Route | Check | Response |
+| --- | --- | --- |
+| `GET /healthz` | Can the HTTP server respond? | 200 with `{"status":"ok"}` |
+| `GET /readyz` | Does a pool ping succeed within two seconds? | 200 with `{"status":"ready"}` or 503 with `{"status":"unavailable"}` |
+
+If PostgreSQL becomes unreachable after startup, the server can remain live while reporting that it is unavailable for database work.
+
+### Graceful shutdown
+
+The server allows five seconds to read request headers. On SIGINT or SIGTERM, the main goroutine calls `srv.Shutdown` to stop accepting connections and gives active requests up to ten seconds to finish. It logs any shutdown error and then calls `pool.Close()`. Closing the pool last keeps database access available while requests finish. The ten-second deadline applies only to HTTP shutdown.
+
+## Wallet persistence
+
+### SQL generation with sqlc
+
+[sqlc.yaml](sqlc.yaml) tells sqlc to check the [SQL queries](db/wallet/queries) against the schema defined by the [migrations](db/wallet/migrations). After editing the SQL, run `sqlc generate` from the repository root to regenerate the typed Go models and query methods in [walletdb](internal/wallet/walletdb).
+
+### Wallet repository
+
+[wallet.Store](internal/wallet/store.go) wraps the generated queries. Callers use `CreateAccount`, `Account`, `Balance`, `Entries` and `PostTransaction` through the wallet package. For example, when a lookup returns `pgx.ErrNoRows`, the repository returns `wallet.ErrAccountNotFound` so callers can handle a missing account without importing the database driver.
+
+### Atomic posting with inTx
+
+[PostTransaction](internal/wallet/ledger.go) uses the private `inTx` helper to record a journal row and all its entries in one PostgreSQL transaction.
+
+```mermaid
+sequenceDiagram
+    participant S as wallet.Store
+    participant Q as walletdb.Queries
+    participant P as PostgreSQL
+    S->>P: BEGIN via pgxpool
+    S->>Q: WithTx(tx)
+    S->>Q: CreateTransaction
+    Q->>P: Insert journal row
+    loop Each posting
+        S->>Q: CreateEntry
+        Q->>P: Insert entry
+    end
+    S->>P: COMMIT
+    alt Deferred checks pass
+        P-->>S: All rows committed
+    else Unbalanced journal
+        P-->>S: Transaction rejected (23514)
+    end
+```
+
+The helper defers rollback immediately after opening the transaction. An insert error or panic triggers cleanup before commit. A successful commit makes the deferred rollback a no-op. Even when every insert succeeds, the caller must check the commit result because PostgreSQL validates the complete journal at that point.
+
+## Double-entry ledger
 
 ### Money and balances
 
 Store amounts as positive integers in the currency's minor unit, using Go `int64` and PostgreSQL `BIGINT`. For BRL, R$10.50 is 1,050 centavos, stored as `1050`. Keep the currency with the amount. The entry direction carries the accounting meaning.
 
-The source of truth is the history of entries. An account starts at zero. Add entries that match its normal balance direction and subtract the others.
+The [ledger migration](db/wallet/migrations/000001_init_ledger.up.sql) defines the `account_balances` view, which derives balances from entry history. An account starts at zero. Add entries that match its normal balance direction and subtract the others.
 
 | Account normal balance | Balance formula |
 | --- | --- |
@@ -41,7 +98,7 @@ erDiagram
 | `transactions` | `id UUID PK`, `description TEXT`, `created_at TIMESTAMPTZ` | Records the business event shared by all its entries. |
 | `entries` | `id BIGINT PK`, `transaction_id UUID FK`, `account_id UUID FK`, `direction entry_direction`, `amount BIGINT`, `currency TEXT`, `created_at TIMESTAMPTZ` | Records one side of the event for one account. |
 
-`PK` means primary key. The foreign keys (`FK`) link `entries.transaction_id` to `transactions.id` and `entries.account_id` to `accounts.id`. The proposed `entry_direction` enum accepts `debit` and `credit`.
+`PK` means primary key. The foreign keys (`FK`) link `entries.transaction_id` to `transactions.id` and `entries.account_id` to `accounts.id`. The `entry_direction` enum accepts `debit` and `credit`.
 
 ### Example transfer
 
@@ -60,15 +117,27 @@ The ledger transaction T1 identifies the transfer. A PostgreSQL transaction make
 
 To reverse T1, post a new transaction that credits Gustavo and debits João by 5000 centavos each. Keep the original entries intact.
 
-### Database guarantees to implement
+### Database guarantees
 
-| Rule | Proposed enforcement |
+| Rule | Enforcement |
 | --- | --- |
 | Each entry has a positive amount and a valid direction. | Require non-null values, check `amount > 0` and use the direction enum. |
 | Currency codes contain three uppercase letters. | Require a non-null code matching `^[A-Z]{3}$`. This checks the format only. |
 | Each entry uses its account's currency. | Reference a unique `accounts(id, currency)` pair from `entries(account_id, currency)`. |
 | Each transaction has at least two entries and equal debit and credit totals per currency. | Validate the complete transaction at commit, including transactions with no entries. A check on one entry cannot verify the totals. |
 | Posted history is append-only. | Restrict updates and deletes on posted transactions and entries. Correct mistakes with reversing transactions. |
+
+## Integration tests
+
+[store_test.go](internal/wallet/store_test.go) exercises the repository against real PostgreSQL. Set `WALLET_TEST_DATABASE_URL` to a dedicated database with the wallet migration applied, then run `go test -v -count=1 ./internal/wallet`. Without the variable, all three tests skip.
+
+| Test | Expected behavior |
+| --- | --- |
+| `TestPostTransaction` | A USD 50 deposit gives the debit-normal bank account and Alice's credit-normal wallet a balance of 5,000 cents each. Alice's entry references the posted transaction. |
+| `TestPostTransactionRejectsUnbalanced` | A USD 20 debit paired with a USD 15 credit fails at commit with SQLSTATE `23514`. Both balances remain zero. |
+| `TestAccountNotFound` | Looking up an unknown UUID returns `wallet.ErrAccountNotFound`. |
+
+Tests run in parallel and use fresh account IDs. Each test closes its own pool during cleanup. Committed rows remain in the test database.
 
 ## Open design questions
 
@@ -78,6 +147,6 @@ To reverse T1, post a new transaction that credits Gustavo and debits João by 5
 
 ## Next steps
 
-1. Add PostgreSQL migrations for the three tables and their constraints.
-2. Test a successful transfer, an unbalanced transfer, a currency mismatch, a rollback and a reversal.
-3. Define the transfer API and settle the concurrency and retry rules before enabling writes.
+1. Extend integration coverage to currency mismatches, empty journals, append-only enforcement and reversals.
+2. Define the transfer API and settle the concurrency and retry rules before enabling writes.
+3. Construct the repository with `wallet.NewStore(pool)` at startup and connect it to the transfer logic and HTTP handlers.
